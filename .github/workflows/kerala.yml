@@ -1,0 +1,140 @@
+name: Kerala results
+
+on:
+  schedule:
+    - cron: "30 10 * * *"
+    - cron: "0 12 * * *"
+    - cron: "30 14 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch Kerala results
+        run: |
+          cat > kerala_fetch.py <<'PYEOF'
+          import json, re, sys, time, html, os
+          from urllib.request import Request, urlopen
+
+          START = "2026-09-02"          # first day to load
+          OUT = "kerala_results.json"
+          HOME = "https://www.keralalotteries.net/"
+          UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9"}
+
+          def get(url):
+              last = None
+              for i in range(3):
+                  try:
+                      with urlopen(Request(url, headers=UA), timeout=40) as r:
+                          return r.read().decode("utf-8", "replace")
+                  except Exception as e:
+                      last = e
+                      time.sleep(3 * (i + 1))
+              raise last
+
+          def to_text(h):
+              h = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", h)
+              h = re.sub(r"(?s)<[^>]+>", "\n", h)
+              h = html.unescape(h)
+              return re.sub(r"[ \t\r\f\v\u00a0]+", " ", h)
+
+          def index_links(h):
+              """date -> (url, label) from the 90 day table on the home page"""
+              found = {}
+              for m in re.finditer(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', h, re.S | re.I):
+                  url, inner = m.group(1), re.sub(r"<[^>]+>", "", m.group(2)).strip()
+                  d = re.fullmatch(r"(\d{2})-(\d{2})-(\d{4})", inner)
+                  if not d or "keralalotteries.net" not in url:
+                      continue
+                  iso = f"{d.group(3)}-{d.group(2)}-{d.group(1)}"
+                  if iso not in found:
+                      found[iso] = url
+              return found
+
+          TICKET = re.compile(r"\b([A-Z]{2})\s?(\d{6})\b")
+
+          def parse_day(page_html):
+              """returns (tickets, complete)"""
+              t = to_text(page_html)
+              start = None
+              for m in re.finditer(r"1st\s*Prize", t, re.I):
+                  if TICKET.search(t[m.end():m.end() + 700]):
+                      start = m.start()
+                      break
+              if start is None:
+                  return [], False
+              rest = t[start:]
+              end = re.search(r"For\s+The\s+Tickets\s+Ending|4th\s*Prize", rest, re.I)
+              seg = rest[:end.start()] if end else rest
+              # drop the consolation block(s): from "Consolation" up to the next numbered prize heading
+              parts = re.split(r"(?i)(?=Consolation\s*Prize)", seg)
+              keep = [parts[0]]
+              for p in parts[1:]:
+                  nxt = re.search(r"(?i)\d+(?:st|nd|rd|th)\s*Prize", p)
+                  if nxt:
+                      keep.append(p[nxt.start():])
+              seg = "\n".join(keep)
+              tickets = []
+              for m in TICKET.finditer(seg):
+                  tk = f"{m.group(1)} {m.group(2)}"
+                  if tk not in tickets:
+                      tickets.append(tk)
+              complete = bool(end) and bool(re.search(r"(?:\b\d{4}\b\s+){3}", rest[end.start():end.start() + 600])) if end else False
+              return tickets, complete
+
+          def main():
+              data = {"updated": "", "results": []}
+              if os.path.exists(OUT):
+                  try:
+                      data = json.load(open(OUT, encoding="utf-8"))
+                  except Exception:
+                      pass
+              have = {r["date"] for r in data["results"] if r.get("nums")}
+              idx = index_links(get(HOME))
+              if not idx:
+                  print("ERROR: could not read the list of draw days from the home page")
+                  sys.exit(1)
+              todo = sorted(d for d in idx if d >= START and d not in have)
+              print("days to fetch:", todo)
+              added = 0
+              for d in todo:
+                  try:
+                      tickets, complete = parse_day(get(idx[d]))
+                  except Exception as e:
+                      print(d, "fetch failed:", e)
+                      continue
+                  if not tickets or not complete:
+                      print(d, "result not complete yet (tickets=%d, complete=%s), will retry" % (len(tickets), complete))
+                      continue
+                  data["results"] = [r for r in data["results"] if r["date"] != d]
+                  data["results"].append({"date": d, "url": idx[d], "tickets": tickets, "nums": [x[-3:] for x in (t.split()[1] for t in tickets)]})
+                  added += 1
+                  print(d, tickets)
+                  time.sleep(1)
+              data["results"].sort(key=lambda r: r["date"])
+              data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+              json.dump(data, open(OUT, "w", encoding="utf-8"), indent=1)
+              print("saved; new days:", added, "total days:", len(data["results"]))
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 kerala_fetch.py
+      - name: Save results file
+        run: |
+          rm -f kerala_fetch.py
+          git config user.name "kerala-bot"
+          git config user.email "kerala-bot@users.noreply.github.com"
+          git add kerala_results.json
+          git diff --cached --quiet || git commit -m "Update Kerala results"
+          git push
+          

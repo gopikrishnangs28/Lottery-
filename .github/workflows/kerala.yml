@@ -32,13 +32,14 @@ jobs:
 
           def get(url):
               last = None
-              for i in range(3):
+              for i in range(6):
                   try:
                       with urlopen(Request(url, headers=UA), timeout=40) as r:
                           return r.read().decode("utf-8", "replace")
                   except Exception as e:
                       last = e
-                      time.sleep(3 * (i + 1))
+                      # 429 = site says "too many requests": wait longer each time
+                      time.sleep(25 * (i + 1) if "429" in str(e) else 3 * (i + 1))
               raise last
 
           def to_text(h):
@@ -73,7 +74,7 @@ jobs:
               if start is None:
                   return [], False
               rest = t[start:]
-              end = re.search(r"For\s+The\s+Tickets\s+Ending|4th\s*Prize", rest, re.I)
+              end = re.search(r"For\s+The\s+Tickets\s+Ending", rest, re.I) or re.search(r"4th\s*Prize", rest, re.I)
               seg = rest[:end.start()] if end else rest
               # drop the consolation block(s): from "Consolation" up to the next numbered prize heading
               parts = re.split(r"(?i)(?=Consolation\s*Prize)", seg)
@@ -88,7 +89,8 @@ jobs:
                   tk = f"{m.group(1)} {m.group(2)}"
                   if tk not in tickets:
                       tickets.append(tk)
-              complete = bool(end) and bool(re.search(r"(?:\b\d{4}\b\s+){3}", rest[end.start():end.start() + 600])) if end else False
+              # the page is complete once the lists of 4 digit numbers (lower prizes) are there
+              complete = bool(re.search(r"(?:\b\d{4}\b[\s,]+){6}", rest))
               return tickets, complete
 
           def main():
@@ -107,6 +109,7 @@ jobs:
               print("days to fetch:", todo)
               added = 0
               for d in todo:
+                  time.sleep(5)
                   try:
                       tickets, complete = parse_day(get(idx[d]))
                   except Exception as e:
@@ -118,8 +121,7 @@ jobs:
                   data["results"] = [r for r in data["results"] if r["date"] != d]
                   data["results"].append({"date": d, "url": idx[d], "tickets": tickets, "nums": [x[-3:] for x in (t.split()[1] for t in tickets)]})
                   added += 1
-                  print(d, tickets)
-                  time.sleep(1)
+                  print(d, len(tickets), "tickets", tickets[:4])
               data["results"].sort(key=lambda r: r["date"])
               data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
               json.dump(data, open(OUT, "w", encoding="utf-8"), indent=1)
